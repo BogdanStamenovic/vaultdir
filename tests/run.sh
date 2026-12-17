@@ -49,6 +49,10 @@ kill $holder 2>/dev/null; wait $holder 2>/dev/null
 check "manual close stops the retry loop" 'case $(systemctl show vaultdir-close-vt1.service -p ActiveState --value) in inactive|failed) true;; *) false;; esac && ! systemctl is-active -q vaultdir-close-vt1.timer'
 sed -i '/^ALERT_CMD=/d' "$T/vt1.conf"
 
+# a failed format (here: an unreadable key file) must not leave a blank image that blocks retries
+mk vblank 10min
+check "failed init leaves no image" '! VAULTDIR_CONF=$T/vblank.conf VAULTDIR_TEST_KEYFILE=$T/does-not-exist "$V" init vblank >/dev/null 2>&1; [ ! -e $T/vblank/img ]'
+
 PY=${VAULTDIR_PY:-$HOME/.local/share/ownbox/tools/use-computer/.venv/bin/python}
 if "$PY" -c 'import use_computer.secretpage' 2>/dev/null; then
   sed -i 's/^TIMEOUT=.*/TIMEOUT=10min/' "$T/vt1.conf"

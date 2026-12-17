@@ -90,9 +90,12 @@ init)
   fi
   command -v cryptsetup >/dev/null || die "cryptsetup is not installed"
   ( umask 077; fallocate -l "$SIZE" "$IMAGE" )
-  trap 'echo "vaultdir: init failed. The plaintext originals are shredded ONLY after the read-back check passes, so unless that line was printed they are intact. Remove $IMAGE (after vaultdir close $name) before retrying." >&2' ERR
+  # An image that never got a LUKS header holds nothing; leaving it would make every
+  # retry refuse with "already exists" (seen 2026-12-17 when the web page timed out).
+  drop_blank(){ $SUDO cryptsetup isLuks "$IMAGE" 2>/dev/null || rm -f "$IMAGE"; }
+  trap 'drop_blank; echo "vaultdir: init failed. The plaintext originals are shredded ONLY after the read-back check passes, so unless that line was printed they are intact. Remove $IMAGE (after vaultdir close $name) before retrying." >&2' ERR
   if [ $web = 1 ]; then
-    "$WEB_PY" "$WEB_HELPER" init "$IMAGE" "$MAPPER" "$name" || die "the passphrase was not set on the web page"
+    "$WEB_PY" "$WEB_HELPER" init "$IMAGE" "$MAPPER" "$name" || { drop_blank; die "the passphrase was not set on the web page; nothing was created"; }
   else
     echo "vaultdir: choose the passphrase for $name (store it in your password manager first)"
     verify=(--verify-passphrase); [ -n "${VAULTDIR_TEST_KEYFILE:-}" ] && verify=()
