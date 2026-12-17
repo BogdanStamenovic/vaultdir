@@ -51,6 +51,8 @@ sed -i '/^ALERT_CMD=/d' "$T/vt1.conf"
 
 # a failed format (here: an unreadable key file) must not leave a blank image that blocks retries
 mk vblank 10min
+mk vhb 10min; sed -i "s#^HEADER_BACKUP=.*#HEADER_BACKUP=$T/no-such-dir/hdr#" "$T/vhb.conf"
+check "missing HEADER_BACKUP dir: refused, nothing created" '! VAULTDIR_CONF=$T/vhb.conf VAULTDIR_TEST_KEYFILE=$T/key "$V" init vhb >/dev/null 2>&1; [ ! -e $T/vhb/img ]'
 check "failed init leaves no image" '! VAULTDIR_CONF=$T/vblank.conf VAULTDIR_TEST_KEYFILE=$T/does-not-exist "$V" init vblank >/dev/null 2>&1; [ ! -e $T/vblank/img ]'
 
 PY=${VAULTDIR_PY:-$HOME/.local/share/ownbox/tools/use-computer/.venv/bin/python}
@@ -70,4 +72,5 @@ else
 fi
 echo "vaultdir: $pass passed, $fail failed"
 echo "== crash test"; bash "$(dirname "$0")/crash-adopt.sh" "$(cd "$(dirname "$0")/.." && pwd)" || fail=$((fail+1))
+echo "== late failure"; bash "$(dirname "$0")/late-fail.sh" "$(cd "$(dirname "$0")/.." && pwd)" || fail=$((fail+1))
 [ $fail = 0 ]

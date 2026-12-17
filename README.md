@@ -52,6 +52,9 @@ Exit codes: 0 ok, 1 failed, 2 usage or refused, 3 closed (`status`).
 - a timed close against a busy mount: the alert runs, the vault stays open and the retry is armed, and a manual close then stops the retry loop;
 - the web unlock driven by `curl`: a wrong passphrase rejected, the right one accepted, the link dead after use.
 
+- a failed init removes a blank image only when `cryptsetup isLuks` positively says "not LUKS", and never once formatting succeeded. `tests/late-fail.sh` fails the header backup after the shred, with isLuks wrong or erroring, and expects the vault to survive and decrypt;
+- `HEADER_BACKUP`'s directory is checked before anything is created.
+
 Not tested: a crash between the copy and the read-back. The ordering is in the code and was reviewed; a mutant that shreds before the read-back is security's check.
 
 ## Limitations

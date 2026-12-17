@@ -89,18 +89,31 @@ init)
     die "$MOUNT is not empty: pass --adopt to move its files into the vault" 2
   fi
   command -v cryptsetup >/dev/null || die "cryptsetup is not installed"
+  # Refuse up front rather than fail after --adopt has shredded the originals.
+  if [ -n "$HEADER_BACKUP" ]; then
+    hb_dir=$(dirname -- "$HEADER_BACKUP")
+    [ -d "$hb_dir" ] && [ -w "$hb_dir" ] || die "HEADER_BACKUP's directory $hb_dir is missing or not writable (is its disk mounted?); nothing was created" 2
+    [ -e "$HEADER_BACKUP" ] && die "HEADER_BACKUP $HEADER_BACKUP already exists; move it aside first" 2
+  fi
   ( umask 077; fallocate -l "$SIZE" "$IMAGE" )
   # An image that never got a LUKS header holds nothing; leaving it would make every
   # retry refuse with "already exists" (seen 2026-12-17 when the web page timed out).
-  drop_blank(){ $SUDO cryptsetup isLuks "$IMAGE" 2>/dev/null || rm -f "$IMAGE"; }
+  # Delete only what is provably not a vault: never after a format succeeded (the image
+  # may hold the only copy once --adopt has shredded the originals), and only when
+  # isLuks says "not LUKS" (exit 1); any other failure of the check keeps the image.
+  formatted=0
+  drop_blank(){ local rc=0; [ "$formatted" = 0 ] || return 0
+    $SUDO cryptsetup isLuks "$IMAGE" 2>/dev/null || rc=$?; [ "$rc" != 1 ] || rm -f "$IMAGE"; return 0; }
   trap 'drop_blank; echo "vaultdir: init failed. The plaintext originals are shredded ONLY after the read-back check passes, so unless that line was printed they are intact. Remove $IMAGE (after vaultdir close $name) before retrying." >&2' ERR
   if [ $web = 1 ]; then
     "$WEB_PY" "$WEB_HELPER" init "$IMAGE" "$MAPPER" "$name" || { drop_blank; die "the passphrase was not set on the web page; nothing was created"; }
+    formatted=1
   else
     echo "vaultdir: choose the passphrase for $name (store it in your password manager first)"
     verify=(--verify-passphrase); [ -n "${VAULTDIR_TEST_KEYFILE:-}" ] && verify=()
     $SUDO cryptsetup luksFormat --type luks2 --pbkdf argon2id --batch-mode \
       ${keyargs[@]+"${keyargs[@]}"} ${verify[@]+"${verify[@]}"} "$IMAGE"
+    formatted=1
     $SUDO cryptsetup open ${keyargs[@]+"${keyargs[@]}"} "$IMAGE" "$MAPPER"
   fi
   $SUDO mkfs.ext4 -q -L "$MAPPER" "/dev/mapper/$MAPPER"
