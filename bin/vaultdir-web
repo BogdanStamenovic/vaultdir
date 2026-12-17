@@ -1,0 +1,85 @@
+#!/usr/bin/env python3
+"""Collect a vault passphrase on a single-use tailnet web page and hand it to cryptsetup.
+
+Called by `vaultdir open|init NAME --web`. The page is use-computer's secretpage (the
+same one `use-computer keyring unlock` serves): bound to the tailnet IP, a 192-bit
+token in the path, dead after one success, 5 failures or the timeout. The passphrase
+goes from the HTTP body straight into cryptsetup's STDIN (`--key-file=-`), never into
+argv, a file, or this process's output. The agent that ran the command only sees the
+URL and whether it worked.
+
+Usage: vaultdir-web open|init IMAGE MAPPER NAME
+"""
+import subprocess
+import sys
+
+try:
+    from use_computer import secretpage
+except ImportError:
+    sys.exit("vaultdir-web: use-computer's secretpage is not importable; "
+             "set VAULTDIR_PY to use-computer's venv python, or open from a terminal")
+
+MIN_LEN = 12
+
+
+def run(args: list[str], secret: str) -> subprocess.CompletedProcess:
+    return subprocess.run(["sudo", "-n", *args], input=secret.encode(),
+                          capture_output=True, check=False, timeout=120)
+
+
+def main() -> int:
+    if len(sys.argv) != 5 or sys.argv[1] not in ("open", "init"):
+        print(__doc__.strip().splitlines()[-1], file=sys.stderr)
+        return 2
+    mode, image, mapper, name = sys.argv[1:]
+    where = f"archserver - vault '{name}'"
+
+    if mode == "open":
+        def submit(secret: str, _f: dict) -> tuple[bool, str]:
+            r = run(["cryptsetup", "open", "--key-file=-", image, mapper], secret)
+            if r.returncode == 0:
+                return True, "Unlocked. You can close this page."
+            return False, "Wrong passphrase."
+        page = secretpage.Page(
+            title=f"Unlock the {name} vault", where=where,
+            prompt="The vault passphrase from your password manager. "
+                   "The agent never sees it.",
+            on_submit=submit, placeholder="Vault passphrase")
+        return 0 if secretpage.serve(page) else 1
+
+    chosen: dict[str, str] = {}
+
+    def first(secret: str, _f: dict) -> tuple[bool, str]:
+        if len(secret) < MIN_LEN:
+            return False, f"At least {MIN_LEN} characters."
+        chosen["p"] = secret
+        return True, "Saved for confirmation. Open the second link the agent posts."
+
+    if not secretpage.serve(secretpage.Page(
+            title=f"Create the {name} vault (1 of 2)", where=where,
+            prompt="Choose the vault passphrase and save it in your password manager "
+                   "FIRST. Without it the vault cannot be opened again.",
+            on_submit=first, placeholder="New passphrase")):
+        return 1
+
+    def confirm(secret: str, _f: dict) -> tuple[bool, str]:
+        if secret != chosen["p"]:
+            return False, "Does not match. Type it again."
+        r = run(["cryptsetup", "luksFormat", "--type", "luks2", "--pbkdf", "argon2id",
+                 "--batch-mode", "--key-file=-", image], secret)
+        if r.returncode != 0:
+            return False, "Formatting failed; tell the agent."
+        r = run(["cryptsetup", "open", "--key-file=-", image, mapper], secret)
+        return (True, "Vault created and unlocked. You can close this page.") \
+            if r.returncode == 0 else (False, "Created, but opening failed; tell the agent.")
+
+    ok = secretpage.serve(secretpage.Page(
+        title=f"Create the {name} vault (2 of 2)", where=where,
+        prompt="Type the same passphrase again.",
+        on_submit=confirm, placeholder="Repeat passphrase"))
+    chosen.clear()
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

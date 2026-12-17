@@ -1,0 +1,147 @@
+#!/usr/bin/env bash
+# vaultdir: keep a directory of secrets in an encrypted LUKS2 file, mounted only
+# while someone who knows the passphrase has opened it, and closed again on a timer.
+#
+#   vaultdir init   NAME [--adopt] [--web]  create the vault (asks the passphrase twice);
+#                                    --adopt moves MOUNT's current files in and shreds the originals
+#   vaultdir open   NAME [--web]     ask the passphrase, mount at MOUNT, arm the auto-close timer
+#                                    --web: on a single-use tailnet page instead of the terminal
+#   vaultdir close  NAME             unmount and lock now
+#   vaultdir status NAME             exit 0 open, 3 closed
+#
+# Config: ${XDG_CONFIG_HOME:-~/.config}/vaultdir/NAME.conf, KEY=value lines (read, never sourced):
+#   IMAGE=~/.NAME-vault.img   MOUNT=~/.NAME   TIMEOUT=2h   SIZE=64M
+#
+# Exit codes: 0 ok, 1 failed, 2 usage or refused, 3 closed (status only).
+#
+# Why the mount point is the directory itself: when the vault is closed the
+# directory is EMPTY, so every consumer fails loudly on a missing file instead
+# of silently reading a plaintext copy. Nothing may live in MOUNT outside the vault.
+#
+# Why root: cryptsetup open and mount need it. The passphrase is always read
+# from the terminal by cryptsetup itself, never by this script, never from argv.
+# VAULTDIR_TEST_KEYFILE exists for the test suite only: it feeds cryptsetup a key
+# file so tests can run without a terminal. Do not set it for a real vault.
+set -euo pipefail
+
+die()  { echo "vaultdir: $*" >&2; exit "${2:-1}"; }
+usage(){ sed -n '4,10p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+SELF=$(readlink -f "$0")
+SUDO=${VAULTDIR_SUDO-sudo}
+WEB_PY=${VAULTDIR_PY:-$HOME/.local/share/ownbox/tools/use-computer/.venv/bin/python}
+WEB_HELPER=$(dirname "$SELF")/vaultdir-web
+
+[ $# -ge 2 ] || usage
+cmd=$1 name=$2; shift 2
+[[ $name =~ ^[a-z0-9][a-z0-9-]{0,30}$ ]] || die "NAME must be [a-z0-9-], at most 31 characters" 2
+
+conf=${VAULTDIR_CONF:-${XDG_CONFIG_HOME:-$HOME/.config}/vaultdir/$name.conf}
+IMAGE="$HOME/.$name-vault.img" MOUNT="$HOME/.$name" TIMEOUT=2h SIZE=64M
+if [ -f "$conf" ]; then
+  while IFS='=' read -r k v; do
+    [[ $k =~ ^[A-Z]+$ ]] || continue
+    v=${v/#\~/$HOME}
+    case $k in IMAGE) IMAGE=$v;; MOUNT) MOUNT=$v;; TIMEOUT) TIMEOUT=$v;; SIZE) SIZE=$v;; esac
+  done < <(grep -E '^[A-Z]+=' "$conf")
+fi
+[[ $TIMEOUT =~ ^[0-9]+(s|min|m|h)$ ]] || die "TIMEOUT '$TIMEOUT' is not like 30min or 2h" 2
+MAPPER="vaultdir-$name"
+UNIT="vaultdir-close-$name"
+OWNER=$(id -un) GROUP=$(id -gn)
+
+keyargs=()
+[ -n "${VAULTDIR_TEST_KEYFILE:-}" ] && keyargs=(--key-file "$VAULTDIR_TEST_KEYFILE")
+
+is_open()    { [ -e "/dev/mapper/$MAPPER" ]; }
+is_mounted() { findmnt -rn -S "/dev/mapper/$MAPPER" -T "$MOUNT" >/dev/null 2>&1; }
+
+arm_timer() {
+  $SUDO systemctl stop "$UNIT.timer" "$UNIT.service" >/dev/null 2>&1 || true
+  $SUDO systemctl reset-failed "$UNIT.timer" "$UNIT.service" >/dev/null 2>&1 || true
+  $SUDO systemd-run --quiet --collect --unit="$UNIT" --on-active="$TIMEOUT" \
+    --setenv=HOME="$HOME" --setenv=VAULTDIR_SUDO= --setenv=VAULTDIR_CONF="$conf" \
+    "$SELF" close "$name"
+  echo "vaultdir: $name auto-closes in $TIMEOUT ($UNIT.timer)"
+}
+
+mount_at() {  # mount the open mapper at $1, owned by the caller
+  $SUDO mount -o nodev,nosuid "/dev/mapper/$MAPPER" "$1"
+}
+
+case $cmd in
+init)
+  adopt=0 web=0
+  for a in "$@"; do case $a in --adopt) adopt=1;; --web) web=1;; *) die "unknown option $a" 2;; esac; done
+  [ -e "$IMAGE" ] && die "$IMAGE already exists; refusing to overwrite a vault" 2
+  is_open && die "/dev/mapper/$MAPPER is already open" 2
+  if [ -d "$MOUNT" ] && [ -n "$(ls -A "$MOUNT")" ] && [ $adopt = 0 ]; then
+    die "$MOUNT is not empty: pass --adopt to move its files into the vault" 2
+  fi
+  command -v cryptsetup >/dev/null || die "cryptsetup is not installed"
+  ( umask 077; fallocate -l "$SIZE" "$IMAGE" )
+  trap 'echo "vaultdir: init failed; nothing was moved. Remove $IMAGE before retrying." >&2' ERR
+  if [ $web = 1 ]; then
+    "$WEB_PY" "$WEB_HELPER" init "$IMAGE" "$MAPPER" "$name" || die "the passphrase was not set on the web page"
+  else
+    echo "vaultdir: choose the passphrase for $name (store it in your password manager first)"
+    verify=(--verify-passphrase); [ -n "${VAULTDIR_TEST_KEYFILE:-}" ] && verify=()
+    $SUDO cryptsetup luksFormat --type luks2 --pbkdf argon2id --batch-mode \
+      ${keyargs[@]+"${keyargs[@]}"} ${verify[@]+"${verify[@]}"} "$IMAGE"
+    $SUDO cryptsetup open ${keyargs[@]+"${keyargs[@]}"} "$IMAGE" "$MAPPER"
+  fi
+  $SUDO mkfs.ext4 -q -L "$MAPPER" "/dev/mapper/$MAPPER"
+  stage=$(mktemp -d "${TMPDIR:-/tmp}/vaultdir-$name.XXXXXX")
+  mount_at "$stage"
+  $SUDO chown "$OWNER:$GROUP" "$stage"; $SUDO chmod 0700 "$stage"
+  $SUDO rmdir "$stage/lost+found" 2>/dev/null || true
+  if [ $adopt = 1 ] && [ -d "$MOUNT" ]; then
+    cp -a "$MOUNT"/. "$stage"/
+    diff -r "$MOUNT" "$stage" >/dev/null || die "the copy into the vault differs from $MOUNT; originals left in place, vault mounted at $stage"
+    n=$(find "$MOUNT" -type f | wc -l)
+    find "$MOUNT" -mindepth 1 -type f -exec shred -u {} +
+    find "$MOUNT" -mindepth 1 -depth -exec rm -rf {} +
+    echo "vaultdir: moved $n file(s) into the vault and shredded the plaintext originals"
+  fi
+  sync; $SUDO umount "$stage"; rmdir "$stage"
+  trap - ERR
+  install -d -m 0700 "$MOUNT"
+  mount_at "$MOUNT"
+  arm_timer
+  echo "vaultdir: $name created and open at $MOUNT"
+  ;;
+open)
+  web=0; [ "${1:-}" = --web ] && web=1
+  [ -e "$IMAGE" ] || die "no vault at $IMAGE (vaultdir init $name)" 2
+  if is_mounted; then echo "vaultdir: $name is already open"; arm_timer; exit 0; fi
+  [ -d "$MOUNT" ] || install -d -m 0700 "$MOUNT"
+  [ -z "$(ls -A "$MOUNT")" ] || die "$MOUNT has files outside the vault; move them before opening" 2
+  if ! is_open; then
+    if [ $web = 1 ]; then "$WEB_PY" "$WEB_HELPER" open "$IMAGE" "$MAPPER" "$name" || die "not unlocked"
+    else $SUDO cryptsetup open ${keyargs[@]+"${keyargs[@]}"} "$IMAGE" "$MAPPER"; fi
+  fi
+  mount_at "$MOUNT"
+  arm_timer
+  echo "vaultdir: $name open at $MOUNT"
+  ;;
+close)
+  if is_mounted; then
+    sync
+    if ! $SUDO umount "$MOUNT" 2>/dev/null; then
+      $SUDO fuser -vm "$MOUNT" >&2 || true
+      die "$MOUNT is busy (processes above); close them and retry"
+    fi
+  fi
+  if is_open; then $SUDO cryptsetup close "$MAPPER"; fi
+  $SUDO systemctl stop "$UNIT.timer" >/dev/null 2>&1 || true
+  echo "vaultdir: $name closed"
+  ;;
+status)
+  if is_mounted; then
+    echo "open at $MOUNT (image $IMAGE); auto-close timer: $(systemctl is-active "$UNIT.timer" 2>/dev/null || echo none)"
+    exit 0
+  fi
+  is_open && { echo "unlocked but NOT mounted: run vaultdir close $name"; exit 1; }
+  echo "closed (image $IMAGE, mount point $MOUNT)"; exit 3
+  ;;
+*) usage ;;
+esac

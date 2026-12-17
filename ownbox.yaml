@@ -1,0 +1,20 @@
+schema: 1
+name: vaultdir
+description: Keep a directory of secrets in an encrypted LUKS2 file that is mounted only while open, and closed again on a timer.
+homepage: https://github.com/BogdanStamenovic/vaultdir
+tags: [secrets, luks, cryptsetup, linux]
+install:
+  platforms: [linux]
+  setup:
+    linux:
+      - command -v cryptsetup >/dev/null || { echo "vaultdir needs cryptsetup (pacman -S cryptsetup)"; exit 1; }
+      - mkdir -p ~/.config/vaultdir
+      - chmod 0755 bin/vaultdir bin/vaultdir-web
+  update:
+    linux:
+      - chmod 0755 bin/vaultdir bin/vaultdir-web
+  remove:
+    linux:
+      - echo "vaultdir removed. Vault images and ~/.config/vaultdir are left alone; delete them yourself if you mean to."
+command:
+  linux: bin/vaultdir
