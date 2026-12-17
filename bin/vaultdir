@@ -8,6 +8,8 @@
 #                                    --web: on a single-use tailnet page instead of the terminal
 #   vaultdir close  NAME             unmount and lock now
 #   vaultdir status NAME             exit 0 open, 3 closed
+#   vaultdir check  NAME [--web]     prove a passphrase opens the vault (cryptsetup --test-passphrase);
+#                                    exit 0 yes, 1 no; changes nothing. Run it right after init.
 #   vaultdir require NAME            exit 0 if open, else 3 with a message; for WRITERS to call
 #                                    first, so a closed vault never gets plaintext recreated in it
 #
@@ -29,7 +31,7 @@
 set -euo pipefail
 
 die()  { echo "vaultdir: $*" >&2; exit "${2:-1}"; }
-usage(){ sed -n '4,14p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+usage(){ sed -n '4,16p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
 SELF=$(readlink -f "$0")
 SUDO=${VAULTDIR_SUDO-sudo}
 WEB_PY=${VAULTDIR_PY:-$HOME/.local/share/ownbox/tools/use-computer/.venv/bin/python}
@@ -145,6 +147,13 @@ init)
   mount_at "$MOUNT"
   arm_timer
   echo "vaultdir: $name created and open at $MOUNT"
+  ;;
+check)
+  web=0; [ "${1:-}" = --web ] && web=1
+  [ -e "$IMAGE" ] || die "no vault at $IMAGE" 2
+  if [ $web = 1 ]; then "$WEB_PY" "$WEB_HELPER" check "$IMAGE" "$MAPPER" "$name" || die "the passphrase was not verified"
+  else $SUDO cryptsetup open --test-passphrase ${keyargs[@]+"${keyargs[@]}"} "$IMAGE" || die "that passphrase does NOT open $IMAGE"; fi
+  echo "vaultdir: verified, that passphrase opens the $name vault"
   ;;
 open)
   web=0; [ "${1:-}" = --web ] && web=1

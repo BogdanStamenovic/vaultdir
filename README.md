@@ -24,8 +24,11 @@ vaultdir init NAME --adopt [--web]   # create; --adopt moves MOUNT's files in, v
 vaultdir open NAME [--web]           # unlock + mount + arm the auto-close timer
 vaultdir close NAME                  # unmount + lock now (refuses, listing processes, if the mount is busy)
 vaultdir status NAME                 # exit 0 open, 3 closed
+vaultdir check NAME [--web]          # prove a passphrase opens the vault; changes nothing
 vaultdir require NAME                # exit 0 open, 3 closed with a message: call it first in anything that WRITES into MOUNT
 ```
+
+Run `check --web` right after `init`, while the vault is still open, with the passphrase pasted from your password manager. If it fails, the files are still readable through the open mount, so nothing is lost. Close the vault and find out later and they are gone.
 
 `require` exists because writers are the dangerous consumers. A reader fails on a missing file when the vault is closed. A writer would silently recreate plaintext in the empty directory.
 

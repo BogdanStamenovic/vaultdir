@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 """Collect a vault passphrase on a single-use tailnet web page and hand it to cryptsetup.
 
-Called by `vaultdir open|init NAME --web`. The page is use-computer's secretpage (the
+Called by `vaultdir open|init|check NAME --web`. The page is use-computer's secretpage (the
 same one `use-computer keyring unlock` serves): bound to the tailnet IP, a 192-bit
 token in the path, dead after one success, 5 failures or the timeout. The passphrase
 goes from the HTTP body straight into cryptsetup's STDIN (`--key-file=-`), never into
 argv, a file, or this process's output. The agent that ran the command only sees the
 URL and whether it worked.
 
-Usage: vaultdir-web open|init IMAGE MAPPER NAME
+Usage: vaultdir-web open|init|check IMAGE MAPPER NAME
 """
 import subprocess
 import sys
@@ -28,7 +28,7 @@ def run(args: list[str], secret: str) -> subprocess.CompletedProcess:
 
 
 def main() -> int:
-    if len(sys.argv) != 5 or sys.argv[1] not in ("open", "init"):
+    if len(sys.argv) != 5 or sys.argv[1] not in ("open", "init", "check"):
         print(__doc__.strip().splitlines()[-1], file=sys.stderr)
         return 2
     mode, image, mapper, name = sys.argv[1:]
@@ -47,6 +47,22 @@ def main() -> int:
             on_submit=submit, placeholder="Vault passphrase")
         return 0 if secretpage.serve(page) else 1
 
+    if mode == "check":
+        # Proves the password-manager entry opens the vault, without touching the mount:
+        # run right after init, while the vault is still open, so a mismatch loses nothing.
+        def check(secret: str, _f: dict) -> tuple[bool, str]:
+            r = run(["cryptsetup", "open", "--test-passphrase", "--key-file=-", image], secret)
+            if r.returncode == 0:
+                return True, "Verified: this passphrase opens the vault. You can close this page."
+            return False, ("This does NOT open the vault. Check the password-manager entry "
+                           "and paste it again.")
+        page = secretpage.Page(
+            title=f"Check the {name} vault passphrase", where=where,
+            prompt="PASTE the passphrase from your password manager (do not type it). "
+                   "This only checks it; nothing is opened or changed.",
+            on_submit=check, placeholder="Paste from password manager")
+        return 0 if secretpage.serve(page) else 1
+
     chosen: dict[str, str] = {}
 
     def first(secret: str, _f: dict) -> tuple[bool, str]:
@@ -57,14 +73,15 @@ def main() -> int:
 
     if not secretpage.serve(secretpage.Page(
             title=f"Create the {name} vault (1 of 2)", where=where,
-            prompt="Choose the vault passphrase and save it in your password manager "
-                   "FIRST. Without it the vault cannot be opened again.",
+            prompt="Save the vault passphrase in your password manager FIRST, then "
+                   "PASTE it from there (do not type it). Without it the vault cannot "
+                   "be opened again.",
             on_submit=first, placeholder="New passphrase")):
         return 1
 
     def confirm(secret: str, _f: dict) -> tuple[bool, str]:
         if secret != chosen["p"]:
-            return False, "Does not match. Type it again."
+            return False, "Does not match. Paste it again from the password manager."
         r = run(["cryptsetup", "luksFormat", "--type", "luks2", "--pbkdf", "argon2id",
                  "--batch-mode", "--key-file=-", image], secret)
         if r.returncode != 0:
@@ -75,7 +92,7 @@ def main() -> int:
 
     ok = secretpage.serve(secretpage.Page(
         title=f"Create the {name} vault (2 of 2)", where=where,
-        prompt="Type the same passphrase again.",
+        prompt="Paste the same passphrase again, from the password manager.",
         on_submit=confirm, placeholder="Repeat passphrase"))
     chosen.clear()
     return 0 if ok else 1

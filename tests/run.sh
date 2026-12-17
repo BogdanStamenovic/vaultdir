@@ -18,6 +18,10 @@ check "init --adopt" 'VAULTDIR_TEST_KEYFILE=$T/key "$V" init vt1 --adopt >/dev/n
 check "adopted files readable inside" '[ "$(cat $T/vt1/m/a $T/vt1/m/d/b)" = "a
 b" ]'
 check "status 0 when open" '"$V" status vt1 >/dev/null'
+printf 'wrong-passphrase-xyz' > "$T/wrongkey"
+check "check: the right passphrase verifies" 'VAULTDIR_TEST_KEYFILE=$T/key "$V" check vt1 >/dev/null 2>&1'
+check "check: a wrong one is refused" '! VAULTDIR_TEST_KEYFILE=$T/wrongkey "$V" check vt1 >/dev/null 2>&1'
+check "check: the vault stays open and mounted" '"$V" status vt1 >/dev/null'
 check "require 0 when open" '"$V" require vt1 2>/dev/null'
 check "originals gone from plain disk after adopt" '[ ! -e $T/vt1/m/a ] || findmnt $T/vt1/m >/dev/null'
 check "LUKS header backup written" '[ -s $T/vt1/hdr ] && sudo cryptsetup isLuks $T/vt1/hdr'
@@ -66,6 +70,12 @@ if "$PY" -c 'import use_computer.secretpage' 2>/dev/null; then
   sleep 3
   check "vault open after web unlock" '"$V" status vt1 >/dev/null'
   check "web link dead after use" '[ "$(curl -s -o /dev/null -w %{http_code} -m 5 "$U")" != 200 ]'
+  ( "$V" check vt1 --web > "$T/c.out" 2> "$T/c.err"; echo "exit=$?" >> "$T/c.out" ) &
+  U=""; for _ in $(seq 1 30); do U=$(grep -oE 'http://[^ ]+' "$T/c.err" | head -1); [ -n "$U" ] && break; sleep 1; done
+  check "web check: a wrong passphrase is NOT verified" 'curl -s -m 30 --data-urlencode secret=wrong-passphrase-xyz "$U" | grep -q "does NOT open"'
+  check "web check: the right one is verified" 'curl -s -m 60 --data-urlencode "secret=$(cat $T/key)" "$U" | grep -q Verified'
+  sleep 2
+  check "web check: exit 0 and the vault still open" 'grep -q exit=0 $T/c.out && "$V" status vt1 >/dev/null'
   "$V" close vt1 >/dev/null
 else
   no "web cases SKIPPED: use_computer.secretpage not importable with $PY"
