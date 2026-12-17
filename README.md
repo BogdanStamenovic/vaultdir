@@ -5,7 +5,8 @@ A directory of secrets kept in an encrypted LUKS2 file. It's mounted only while 
 ## How it works
 
 - One LUKS2 image file per vault (argon2id; ext4 inside), mounted **at the directory itself** (`MOUNT`). When the vault is closed, the directory is empty. Every consumer then fails on a missing file instead of silently reading a plaintext copy. Nothing may live in `MOUNT` outside the vault; `open` refuses if something does.
-- `open` arms a systemd timer (`vaultdir-close-NAME`) that closes the vault after `TIMEOUT`. Re-running `open` on an open vault re-arms it.
+- `open` arms a systemd timer (`vaultdir-close-NAME`) that closes the vault after `TIMEOUT`. Re-running `open` on an open vault re-arms it. If the timed close finds the mount busy, it runs `ALERT_CMD` and retries every 5 minutes (`Restart=on-failure`) until it succeeds or someone runs `close`.
+- `init --adopt` copies the files in, flushes and unmounts the vault, mounts it again and compares what it **reads back**. Only then does it shred the originals, so a crash at any point leaves one complete copy.
 - The passphrase is read by `cryptsetup` from the terminal, or, with `--web`, from a single-use page on the tailnet. The page is use-computer's `secretpage`: tailnet IP only, a 192-bit token in the path, dead after one success, 5 failures or 10 minutes. The passphrase goes from the HTTP body into cryptsetup's stdin. It never goes into argv, a file or the log, so the agent that started the unlock sees only the URL and the result.
 
 ## Install
@@ -23,7 +24,10 @@ vaultdir init NAME --adopt [--web]   # create; --adopt moves MOUNT's files in, v
 vaultdir open NAME [--web]           # unlock + mount + arm the auto-close timer
 vaultdir close NAME                  # unmount + lock now (refuses, listing processes, if the mount is busy)
 vaultdir status NAME                 # exit 0 open, 3 closed
+vaultdir require NAME                # exit 0 open, 3 closed with a message: call it first in anything that WRITES into MOUNT
 ```
+
+`require` exists because writers are the dangerous consumers. A reader fails on a missing file when the vault is closed. A writer would silently recreate plaintext in the empty directory.
 
 Config, optional: `~/.config/vaultdir/NAME.conf`. It holds `KEY=value` lines, read and never sourced:
 
@@ -33,12 +37,22 @@ Config, optional: `~/.config/vaultdir/NAME.conf`. It holds `KEY=value` lines, re
 | `MOUNT` | `~/.NAME` |
 | `TIMEOUT` | `2h` (`30s`, `45min`, `8h`) |
 | `SIZE` | `64M` (at `init` only) |
+| `OPTS` | `nodev,nosuid,noexec` (mount options; scripts inside run as `bash FILE`) |
+| `HEADER_BACKUP` | empty; a path makes `init` write `cryptsetup luksHeaderBackup` there (useless without the passphrase, saves the vault from one bad sector in the header) |
+| `ALERT_CMD` | empty; a command that gets a message FILE appended when the timer's close fails |
 
 Exit codes: 0 ok, 1 failed, 2 usage or refused, 3 closed (`status`).
 
 ## Tests
 
-`bash tests/run.sh` creates throwaway vaults under a temp dir (needs sudo). It checks init/adopt, open/close/status, a refusal when MOUNT holds stray files, the auto-close timer firing, and the web unlock driven by `curl`: a wrong passphrase rejected, the right one accepted, the link dead after use.
+`bash tests/run.sh` creates throwaway vaults under a temp dir (needs sudo). 26 checks, among them:
+- init/adopt, the header backup and noexec;
+- open, close, status and require, plus the refusals when MOUNT holds stray files;
+- the auto-close timer firing;
+- a timed close against a busy mount: the alert runs, the vault stays open and the retry is armed, and a manual close then stops the retry loop;
+- the web unlock driven by `curl`: a wrong passphrase rejected, the right one accepted, the link dead after use.
+
+Not tested: a crash between the copy and the read-back. The ordering is in the code and was reviewed; a mutant that shreds before the read-back is security's check.
 
 ## Limitations
 
@@ -47,4 +61,6 @@ Exit codes: 0 ok, 1 failed, 2 usage or refused, 3 closed (`status`).
 - **The timer counts from `open`, not from the last use.** A long session gets closed mid-work; run `open` again (it re-arms) or raise `TIMEOUT`.
 - **Lost passphrase = lost vault.** There's no recovery key. Store the passphrase in a password manager before `init`.
 - `close` fails when a process holds a file open in the vault, and then it says which process. The timer's close fails the same way; the vault then stays open until the next `close`.
-- `--adopt` shreds the originals on ext4. `shred` doesn't reach copies left in journal blocks, so data that was ever on the plain disk may survive there until it's overwritten.
+- **`--adopt` does not erase history on an SSD.** `shred` overwrites a file in place, but an SSD's flash translation layer writes those overwrites to new pages. Without TRIM the old pages stay readable from the raw disk, and so do earlier versions of a file and deleted copies. So the vault protects secrets created or rotated **after** adoption. Anything that lived on the plain disk before should be rotated if a stolen disk is in your threat model. (Measured on archserver, 2026-12-17: root on unencrypted NVMe, `fstrim.timer` disabled.)
+- The auto-close timer is monotonic: time the machine spends suspended does not count.
+- Root runs the user-owned script for the timed close. That is no escalation while the user already has `NOPASSWD: ALL`; if sudo is ever narrowed, pin a root-owned copy for the timer.

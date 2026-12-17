@@ -8,9 +8,13 @@
 #                                    --web: on a single-use tailnet page instead of the terminal
 #   vaultdir close  NAME             unmount and lock now
 #   vaultdir status NAME             exit 0 open, 3 closed
+#   vaultdir require NAME            exit 0 if open, else 3 with a message; for WRITERS to call
+#                                    first, so a closed vault never gets plaintext recreated in it
 #
 # Config: ${XDG_CONFIG_HOME:-~/.config}/vaultdir/NAME.conf, KEY=value lines (read, never sourced):
 #   IMAGE=~/.NAME-vault.img   MOUNT=~/.NAME   TIMEOUT=2h   SIZE=64M
+#   OPTS=nodev,nosuid,noexec  HEADER_BACKUP=<path, written at init>
+#   ALERT_CMD=<command; gets a message FILE appended when the timer's close fails>
 #
 # Exit codes: 0 ok, 1 failed, 2 usage or refused, 3 closed (status only).
 #
@@ -37,13 +41,16 @@ cmd=$1 name=$2; shift 2
 
 conf=${VAULTDIR_CONF:-${XDG_CONFIG_HOME:-$HOME/.config}/vaultdir/$name.conf}
 IMAGE="$HOME/.$name-vault.img" MOUNT="$HOME/.$name" TIMEOUT=2h SIZE=64M
+OPTS=nodev,nosuid,noexec HEADER_BACKUP="" ALERT_CMD=""
 if [ -f "$conf" ]; then
   while IFS='=' read -r k v; do
-    [[ $k =~ ^[A-Z]+$ ]] || continue
+    [[ $k =~ ^[A-Z_]+$ ]] || continue
     v=${v/#\~/$HOME}
-    case $k in IMAGE) IMAGE=$v;; MOUNT) MOUNT=$v;; TIMEOUT) TIMEOUT=$v;; SIZE) SIZE=$v;; esac
-  done < <(grep -E '^[A-Z]+=' "$conf")
+    case $k in IMAGE) IMAGE=$v;; MOUNT) MOUNT=$v;; TIMEOUT) TIMEOUT=$v;; SIZE) SIZE=$v;;
+      OPTS) OPTS=$v;; HEADER_BACKUP) HEADER_BACKUP=$v;; ALERT_CMD) ALERT_CMD=$v;; esac
+  done < <(grep -E '^[A-Z_]+=' "$conf")
 fi
+[[ $OPTS =~ ^[a-z,]+$ ]] || die "OPTS '$OPTS' is not a mount option list" 2
 [[ $TIMEOUT =~ ^[0-9]+(s|min|m|h)$ ]] || die "TIMEOUT '$TIMEOUT' is not like 30min or 2h" 2
 MAPPER="vaultdir-$name"
 UNIT="vaultdir-close-$name"
@@ -58,14 +65,18 @@ is_mounted() { findmnt -rn -S "/dev/mapper/$MAPPER" -T "$MOUNT" >/dev/null 2>&1;
 arm_timer() {
   $SUDO systemctl stop "$UNIT.timer" "$UNIT.service" >/dev/null 2>&1 || true
   $SUDO systemctl reset-failed "$UNIT.timer" "$UNIT.service" >/dev/null 2>&1 || true
+  # Restart=on-failure: a busy mount makes close exit 1; retry every 5 min instead of
+  # leaving the vault open with nobody told (close also runs ALERT_CMD on failure).
   $SUDO systemd-run --quiet --collect --unit="$UNIT" --on-active="$TIMEOUT" \
+    -p Restart=on-failure -p RestartSec=5min \
     --setenv=HOME="$HOME" --setenv=VAULTDIR_SUDO= --setenv=VAULTDIR_CONF="$conf" \
+    --setenv=VAULTDIR_FROM_TIMER=1 --uid=root \
     "$SELF" close "$name"
   echo "vaultdir: $name auto-closes in $TIMEOUT ($UNIT.timer)"
 }
 
 mount_at() {  # mount the open mapper at $1, owned by the caller
-  $SUDO mount -o nodev,nosuid "/dev/mapper/$MAPPER" "$1"
+  $SUDO mount -o "$OPTS" "/dev/mapper/$MAPPER" "$1"
 }
 
 case $cmd in
@@ -79,7 +90,7 @@ init)
   fi
   command -v cryptsetup >/dev/null || die "cryptsetup is not installed"
   ( umask 077; fallocate -l "$SIZE" "$IMAGE" )
-  trap 'echo "vaultdir: init failed; nothing was moved. Remove $IMAGE before retrying." >&2' ERR
+  trap 'echo "vaultdir: init failed. The plaintext originals are shredded ONLY after the read-back check passes, so unless that line was printed they are intact. Remove $IMAGE (after vaultdir close $name) before retrying." >&2' ERR
   if [ $web = 1 ]; then
     "$WEB_PY" "$WEB_HELPER" init "$IMAGE" "$MAPPER" "$name" || die "the passphrase was not set on the web page"
   else
@@ -96,13 +107,23 @@ init)
   $SUDO rmdir "$stage/lost+found" 2>/dev/null || true
   if [ $adopt = 1 ] && [ -d "$MOUNT" ]; then
     cp -a "$MOUNT"/. "$stage"/
-    diff -r "$MOUNT" "$stage" >/dev/null || die "the copy into the vault differs from $MOUNT; originals left in place, vault mounted at $stage"
+    # Durability before destruction: flush and unmount the vault, mount it again, and
+    # compare what is READ BACK from it. Only then are the plaintext originals shredded,
+    # so a crash at any point leaves at least one complete copy.
+    sync -f "$stage"; $SUDO umount "$stage"; sync; mount_at "$stage"
+    diff -r "$MOUNT" "$stage" >/dev/null || die "the copy read back from the vault differs from $MOUNT; originals left in place, vault mounted at $stage"
     n=$(find "$MOUNT" -type f | wc -l)
     find "$MOUNT" -mindepth 1 -type f -exec shred -u {} +
     find "$MOUNT" -mindepth 1 -depth -exec rm -rf {} +
-    echo "vaultdir: moved $n file(s) into the vault and shredded the plaintext originals"
+    sync
+    echo "vaultdir: moved $n file(s) into the vault (verified after a remount) and shredded the plaintext originals"
   fi
   sync; $SUDO umount "$stage"; rmdir "$stage"
+  if [ -n "$HEADER_BACKUP" ]; then
+    $SUDO cryptsetup luksHeaderBackup "$IMAGE" --header-backup-file "$HEADER_BACKUP"
+    $SUDO chown "$OWNER:$GROUP" "$HEADER_BACKUP"; chmod 0600 "$HEADER_BACKUP"
+    echo "vaultdir: LUKS header backed up to $HEADER_BACKUP (useless without the passphrase)"
+  fi
   trap - ERR
   install -d -m 0700 "$MOUNT"
   mount_at "$MOUNT"
@@ -128,12 +149,24 @@ close)
     sync
     if ! $SUDO umount "$MOUNT" 2>/dev/null; then
       $SUDO fuser -vm "$MOUNT" >&2 || true
+      if [ -n "${VAULTDIR_FROM_TIMER:-}" ] && [ -n "$ALERT_CMD" ]; then
+        m=$(mktemp); printf 'vault %s: the timed close FAILED, %s is busy; it stays OPEN and retries every 5 min. Close what holds it, or run: vaultdir close %s\n' "$name" "$MOUNT" "$name" > "$m"
+        chmod 0644 "$m"; read -r -a alert <<< "$ALERT_CMD"; runuser -u "$(stat -c %U "$IMAGE")" -- "${alert[@]}" "$m" || true; rm -f "$m"
+      fi
       die "$MOUNT is busy (processes above); close them and retry"
     fi
   fi
   if is_open; then $SUDO cryptsetup close "$MAPPER"; fi
+  # Stop the timer AND a close-retry service sitting in auto-restart, or that retry
+  # would later close a vault reopened under the same name. Not from inside it.
   $SUDO systemctl stop "$UNIT.timer" >/dev/null 2>&1 || true
+  [ -n "${VAULTDIR_FROM_TIMER:-}" ] || $SUDO systemctl stop "$UNIT.service" >/dev/null 2>&1 || true
   echo "vaultdir: $name closed"
+  ;;
+require)
+  is_mounted && exit 0
+  echo "vaultdir: the $name vault is CLOSED; open it first (vaultdir open $name --web). Refusing to write secrets to plain disk." >&2
+  exit 3
   ;;
 status)
   if is_mounted; then

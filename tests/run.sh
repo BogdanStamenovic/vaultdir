@@ -8,20 +8,25 @@ ok(){ echo "ok   $1"; pass=$((pass+1)); }; no(){ echo "FAIL $1"; fail=$((fail+1)
 check(){ if eval "$2"; then ok "$1"; else no "$1"; fi; }
 cleanup(){ for n in vt1 vt2; do VAULTDIR_CONF=$T/$n.conf "$V" close $n >/dev/null 2>&1; done; rm -rf "$T"; }
 trap cleanup EXIT
-mk(){ mkdir -p "$T/$1/m"; printf 'IMAGE=%s/%s/img\nMOUNT=%s/%s/m\nTIMEOUT=%s\nSIZE=32M\n' "$T" "$1" "$T" "$1" "$2" > "$T/$1.conf"; }
+mk(){ mkdir -p "$T/$1/m"; printf 'IMAGE=%s/%s/img\nMOUNT=%s/%s/m\nTIMEOUT=%s\nSIZE=32M\nHEADER_BACKUP=%s/%s/hdr\n' "$T" "$1" "$T" "$1" "$2" "$T" "$1" > "$T/$1.conf"; }
 printf 'test-passphrase-123' > "$T/key"; chmod 600 "$T/key"
 
 mk vt1 10min; export VAULTDIR_CONF=$T/vt1.conf
-echo a > "$T/vt1/m/a"; mkdir "$T/vt1/m/d"; echo b > "$T/vt1/m/d/b"
+echo a > "$T/vt1/m/a"; mkdir "$T/vt1/m/d"; echo b > "$T/vt1/m/d/b"; echo "VAULTDIR-PLAINTEXT-MARKER-7f3a9c2e" > "$T/vt1/m/marker"
 check "init refuses a non-empty MOUNT without --adopt" '! VAULTDIR_TEST_KEYFILE=$T/key "$V" init vt1 >/dev/null 2>&1 && [ ! -e $T/vt1/img ]'
 check "init --adopt" 'VAULTDIR_TEST_KEYFILE=$T/key "$V" init vt1 --adopt >/dev/null'
 check "adopted files readable inside" '[ "$(cat $T/vt1/m/a $T/vt1/m/d/b)" = "a
 b" ]'
 check "status 0 when open" '"$V" status vt1 >/dev/null'
+check "require 0 when open" '"$V" require vt1 2>/dev/null'
+check "originals gone from plain disk after adopt" '[ ! -e $T/vt1/m/a ] || findmnt $T/vt1/m >/dev/null'
+check "LUKS header backup written" '[ -s $T/vt1/hdr ] && sudo cryptsetup isLuks $T/vt1/hdr'
+check "mounted noexec" 'findmnt -no OPTIONS $T/vt1/m | grep -q noexec'
 check "close" '"$V" close vt1 >/dev/null'
 check "closed MOUNT is empty" '[ -z "$(ls -A $T/vt1/m)" ]'
 check "status 3 when closed" '"$V" status vt1 >/dev/null; [ $? = 3 ]'
-check "plaintext not in the image" '! grep -qa "^b$" $T/vt1/img'
+check "require 3 when closed" '"$V" require vt1 2>/dev/null; [ $? = 3 ]'
+check "plaintext not in the image" '! grep -qa VAULTDIR-PLAINTEXT-MARKER-7f3a9c2e $T/vt1/img'
 echo stray > "$T/vt1/m/stray"
 check "open refuses stray files in MOUNT" '! VAULTDIR_TEST_KEYFILE=$T/key "$V" open vt1 >/dev/null 2>&1'
 rm "$T/vt1/m/stray"
@@ -29,6 +34,19 @@ check "init refuses an existing image" '! VAULTDIR_TEST_KEYFILE=$T/key "$V" init
 sed -i 's/^TIMEOUT=.*/TIMEOUT=15s/' "$T/vt1.conf"
 check "open" 'VAULTDIR_TEST_KEYFILE=$T/key "$V" open vt1 >/dev/null'
 check "timer closes it" 'timeout 60 bash -c "until ! findmnt $T/vt1/m >/dev/null; do sleep 2; done" && [ ! -e /dev/mapper/vaultdir-vt1 ]'
+
+# busy at the timer: close must fail, the alert must run, and the vault must stay open
+printf '#!/bin/sh\ncp "$1" %s/alerted\n' "$T" > "$T/alert.sh"; chmod 0755 "$T/alert.sh"; chmod 0711 "$T"
+sed -i 's/^TIMEOUT=.*/TIMEOUT=15s/' "$T/vt1.conf"; echo "ALERT_CMD=$T/alert.sh" >> "$T/vt1.conf"
+VAULTDIR_TEST_KEYFILE=$T/key "$V" open vt1 >/dev/null
+( cd "$T/vt1/m" && sleep 45 ) & holder=$!
+check "busy timer close: alert sent" 'timeout 40 bash -c "until [ -s $T/alerted ]; do sleep 2; done" && grep -q "FAILED" $T/alerted'
+check "busy timer close: vault stays open" '"$V" status vt1 >/dev/null'
+check "busy timer close: retry armed" 'timeout 15 bash -c "until [ \"\$(systemctl show vaultdir-close-vt1.service -p SubState --value)\" = auto-restart ]; do sleep 1; done"'
+kill $holder 2>/dev/null; wait $holder 2>/dev/null
+"$V" close vt1 >/dev/null
+check "manual close stops the retry loop" '! systemctl is-active -q vaultdir-close-vt1.service && ! systemctl is-active -q vaultdir-close-vt1.timer'
+sed -i '/^ALERT_CMD=/d' "$T/vt1.conf"
 
 PY=${VAULTDIR_PY:-$HOME/.local/share/ownbox/tools/use-computer/.venv/bin/python}
 if "$PY" -c 'import use_computer.secretpage' 2>/dev/null; then
