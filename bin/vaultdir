@@ -29,7 +29,7 @@
 set -euo pipefail
 
 die()  { echo "vaultdir: $*" >&2; exit "${2:-1}"; }
-usage(){ sed -n '4,10p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+usage(){ sed -n '4,14p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
 SELF=$(readlink -f "$0")
 SUDO=${VAULTDIR_SUDO-sudo}
 WEB_PY=${VAULTDIR_PY:-$HOME/.local/share/ownbox/tools/use-computer/.venv/bin/python}
