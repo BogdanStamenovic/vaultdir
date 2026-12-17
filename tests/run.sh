@@ -6,7 +6,7 @@ V=$(cd "$(dirname "$0")/.." && pwd)/bin/vaultdir
 T=$(mktemp -d); pass=0 fail=0
 ok(){ echo "ok   $1"; pass=$((pass+1)); }; no(){ echo "FAIL $1"; fail=$((fail+1)); }
 check(){ if eval "$2"; then ok "$1"; else no "$1"; fi; }
-cleanup(){ for n in vt1 vt2; do VAULTDIR_CONF=$T/$n.conf "$V" close $n >/dev/null 2>&1; done; rm -rf "$T"; }
+cleanup(){ for n in vt1 vt2 vhb vblank; do VAULTDIR_CONF=$T/$n.conf "$V" close $n >/dev/null 2>&1; done; rm -rf "$T"; }
 trap cleanup EXIT
 mk(){ mkdir -p "$T/$1/m"; printf 'IMAGE=%s/%s/img\nMOUNT=%s/%s/m\nTIMEOUT=%s\nSIZE=32M\nHEADER_BACKUP=%s/%s/hdr\n' "$T" "$1" "$T" "$1" "$2" "$T" "$1" > "$T/$1.conf"; }
 printf 'test-passphrase-123' > "$T/key"; chmod 600 "$T/key"
