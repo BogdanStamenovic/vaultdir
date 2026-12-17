@@ -16,7 +16,7 @@
 #   OPTS=nodev,nosuid,noexec  HEADER_BACKUP=<path, written at init>
 #   ALERT_CMD=<command; gets a message FILE appended when the timer's close fails>
 #
-# Exit codes: 0 ok, 1 failed, 2 usage or refused, 3 closed (status only).
+# Exit codes: 0 ok, 1 failed, 2 usage or refused, 3 closed (status and require).
 #
 # Why the mount point is the directory itself: when the vault is closed the
 # directory is EMPTY, so every consumer fails loudly on a missing file instead

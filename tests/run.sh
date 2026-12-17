@@ -45,7 +45,8 @@ check "busy timer close: vault stays open" '"$V" status vt1 >/dev/null'
 check "busy timer close: retry armed" 'timeout 15 bash -c "until [ \"\$(systemctl show vaultdir-close-vt1.service -p SubState --value)\" = auto-restart ]; do sleep 1; done"'
 kill $holder 2>/dev/null; wait $holder 2>/dev/null
 "$V" close vt1 >/dev/null
-check "manual close stops the retry loop" '! systemctl is-active -q vaultdir-close-vt1.service && ! systemctl is-active -q vaultdir-close-vt1.timer'
+# A unit in auto-restart reports "activating", so is-active alone would pass a live retry loop.
+check "manual close stops the retry loop" 'case $(systemctl show vaultdir-close-vt1.service -p ActiveState --value) in inactive|failed) true;; *) false;; esac && ! systemctl is-active -q vaultdir-close-vt1.timer'
 sed -i '/^ALERT_CMD=/d' "$T/vt1.conf"
 
 PY=${VAULTDIR_PY:-$HOME/.local/share/ownbox/tools/use-computer/.venv/bin/python}
@@ -63,4 +64,6 @@ if "$PY" -c 'import use_computer.secretpage' 2>/dev/null; then
 else
   no "web cases SKIPPED: use_computer.secretpage not importable with $PY"
 fi
-echo "vaultdir: $pass passed, $fail failed"; [ $fail = 0 ]
+echo "vaultdir: $pass passed, $fail failed"
+echo "== crash test"; bash "$(dirname "$0")/crash-adopt.sh" "$(cd "$(dirname "$0")/.." && pwd)" || fail=$((fail+1))
+[ $fail = 0 ]
