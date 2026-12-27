@@ -2,8 +2,8 @@
 # vaultdir: keep a directory of secrets in an encrypted LUKS2 file, mounted only
 # while someone who knows the passphrase has opened it, and closed again on a timer.
 #
-#   vaultdir init   NAME [--adopt] [--web]  create the vault (asks the passphrase twice);
-#                                    --adopt moves MOUNT's current files in and shreds the originals
+#   vaultdir init   NAME [--adopt] [--web] [--size SIZE]  create the vault (asks the passphrase
+#                                    twice); --adopt moves MOUNT's current files in and shreds the originals
 #   vaultdir open   NAME [--web]     ask the passphrase, mount at MOUNT, arm the auto-close timer
 #                                    --web: on a single-use tailnet page instead of the terminal
 #   vaultdir close  NAME             unmount and lock now
@@ -12,6 +12,9 @@
 #                                    exit 0 yes, 1 no; changes nothing. Run it right after init.
 #   vaultdir require NAME            exit 0 if open, else 3 with a message; for WRITERS to call
 #                                    first, so a closed vault never gets plaintext recreated in it
+#   vaultdir resize NAME SIZE        make the vault bigger (500M, 20G, 1T), as far as the disk allows;
+#                                    keeps the contents, applies at the next open, never shrinks
+#   vaultdir delete NAME [--confirm NAME]  destroy a CLOSED vault for good: keys, image, header backup
 #
 # Config: ${XDG_CONFIG_HOME:-~/.config}/vaultdir/NAME.conf, KEY=value lines (read, never sourced):
 #   IMAGE=~/.NAME-vault.img   MOUNT=~/.NAME   TIMEOUT=2h   SIZE=64M
@@ -30,8 +33,8 @@
 # file so tests can run without a terminal. Do not set it for a real vault.
 set -euo pipefail
 
-die()  { echo "vaultdir: $*" >&2; exit "${2:-1}"; }
-usage(){ sed -n '4,16p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+die()  { echo "vaultdir: $1" >&2; exit "${2:-1}"; }
+usage(){ sed -n '4,19p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
 SELF=$(readlink -f "$0")
 SUDO=${VAULTDIR_SUDO-sudo}
 WEB_PY=${VAULTDIR_PY:-$HOME/.local/share/ownbox/tools/use-computer/.venv/bin/python}
@@ -64,6 +67,11 @@ keyargs=()
 is_open()    { [ -e "/dev/mapper/$MAPPER" ]; }
 is_mounted() { findmnt -rn -S "/dev/mapper/$MAPPER" -T "$MOUNT" >/dev/null 2>&1; }
 
+to_bytes() {  # 500M, 20G, 1T -> bytes (powers of 1024, as fallocate reads them)
+  [[ $1 =~ ^[1-9][0-9]{0,5}[MGT]$ ]] || die "SIZE '$1' is not like 500M, 20G or 1T" 2
+  numfmt --from=iec "$1"
+}
+
 arm_timer() {
   $SUDO systemctl stop "$UNIT.timer" "$UNIT.service" >/dev/null 2>&1 || true
   $SUDO systemctl reset-failed "$UNIT.timer" "$UNIT.service" >/dev/null 2>&1 || true
@@ -84,7 +92,9 @@ mount_at() {  # mount the open mapper at $1, owned by the caller
 case $cmd in
 init)
   adopt=0 web=0
-  for a in "$@"; do case $a in --adopt) adopt=1;; --web) web=1;; *) die "unknown option $a" 2;; esac; done
+  while [ $# -gt 0 ]; do case $1 in --adopt) adopt=1;; --web) web=1;;
+    --size) [ $# -ge 2 ] || die "--size needs a value" 2; to_bytes "$2" >/dev/null; SIZE=$2; shift;;
+    *) die "unknown option $1" 2;; esac; shift; done
   [ -e "$IMAGE" ] && die "$IMAGE already exists; refusing to overwrite a vault" 2
   is_open && die "/dev/mapper/$MAPPER is already open" 2
   if [ -d "$MOUNT" ] && [ -n "$(ls -A "$MOUNT")" ] && [ $adopt = 0 ]; then
@@ -97,7 +107,8 @@ init)
     [ -d "$hb_dir" ] && [ -w "$hb_dir" ] || die "HEADER_BACKUP's directory $hb_dir is missing or not writable (is its disk mounted?); nothing was created" 2
     [ -e "$HEADER_BACKUP" ] && die "HEADER_BACKUP $HEADER_BACKUP already exists; move it aside first" 2
   fi
-  ( umask 077; fallocate -l "$SIZE" "$IMAGE" )
+  # A full disk can leave a partly allocated file behind, which would block every retry.
+  ( umask 077; fallocate -l "$SIZE" "$IMAGE" ) || { rm -f "$IMAGE"; die "could not reserve $SIZE for $IMAGE; nothing was created"; }
   # An image that never got a LUKS header holds nothing; leaving it would make every
   # retry refuse with "already exists" (seen 2026-12-17 when the web page timed out).
   # Delete only what is provably not a vault: never after a format succeeded (the image
@@ -166,6 +177,10 @@ open)
     else $SUDO cryptsetup open ${keyargs[@]+"${keyargs[@]}"} "$IMAGE" "$MAPPER"; fi
   fi
   mount_at "$MOUNT"
+  # After `resize` the mapping already covers the whole image; the filesystem has to follow.
+  # Does nothing when they already match. A failure here must not keep the secrets from being read.
+  $SUDO resize2fs "/dev/mapper/$MAPPER" >/dev/null 2>&1 ||
+    echo "vaultdir: WARNING: could not grow the filesystem in $name; it works at its old size" >&2
   arm_timer
   echo "vaultdir: $name open at $MOUNT"
   ;;
@@ -187,6 +202,55 @@ close)
   $SUDO systemctl stop "$UNIT.timer" >/dev/null 2>&1 || true
   [ -n "${VAULTDIR_FROM_TIMER:-}" ] || $SUDO systemctl stop "$UNIT.service" >/dev/null 2>&1 || true
   echo "vaultdir: $name closed"
+  ;;
+resize)
+  [ $# = 1 ] || die "usage: vaultdir resize NAME SIZE" 2
+  new=$(to_bytes "$1")
+  [ -f "$IMAGE" ] || die "no vault at $IMAGE (vaultdir init $name)" 2
+  old=$(stat -Lc %s "$IMAGE")
+  [ "$new" -ge "$old" ] || die "$name is already $(numfmt --to=iec "$old"); shrinking is not supported" 2
+  [ "$new" -gt "$old" ] || { echo "vaultdir: $name is already $1"; exit 0; }
+  free=$(df --output=avail -B1 "$IMAGE" | tail -n1 | tr -d ' ')
+  [ $((new - old)) -le "$free" ] || die "not enough disk space: needs $(numfmt --to=iec $((new - old))) more, $(numfmt --to=iec "$free") free where $IMAGE is; nothing was changed" 2
+  # Reserved, not sparse: a sparse image on a disk that fills up later would lose writes
+  # inside the vault. Only the end of the file moves, so this is safe on an open vault too:
+  # its loop device keeps the old size until the next open.
+  if ! fallocate -o "$old" -l $((new - old)) "$IMAGE"; then
+    truncate -s "$old" "$IMAGE"; die "could not reserve $1; $name is unchanged"
+  fi
+  if is_open; then echo "vaultdir: $name grown to $1; it is open now, so the new size applies after: vaultdir close $name, then open"
+  else echo "vaultdir: $name grown to $1; the new size applies at the next open"; fi
+  ;;
+delete)
+  confirm=""
+  while [ $# -gt 0 ]; do case $1 in --confirm) [ $# -ge 2 ] || die "--confirm needs the vault's name" 2; confirm=$2; shift;;
+    *) die "unknown option $1" 2;; esac; shift; done
+  [ -f "$IMAGE" ] || die "no vault at $IMAGE" 2
+  if is_open || is_mounted; then die "$name is open; run vaultdir close $name first" 2; fi
+  # IMAGE comes from a config file: a wrong path there must not cost somebody another file.
+  $SUDO cryptsetup isLuks "$IMAGE" 2>/dev/null || die "$IMAGE is not a LUKS vault; refusing to delete it" 2
+  if [ -z "$confirm" ]; then
+    [ -t 0 ] || die "delete cannot be undone: pass --confirm $name" 2
+    echo "vaultdir: this destroys the $name vault and everything in it for good: $IMAGE ($(stat -Lc %s "$IMAGE" | numfmt --to=iec))" >&2
+    read -r -p "Type the vault's name to delete it: " confirm || true
+  fi
+  [ "$confirm" = "$name" ] || die "the name does not match; nothing was deleted" 2
+  img=$(readlink -f "$IMAGE")
+  uuid=$($SUDO cryptsetup luksUUID "$img")
+  # Keys first: from here on no copy of this file can be opened, even if the removal fails.
+  $SUDO cryptsetup luksErase --batch-mode "$img" || die "could not erase the keys; $img is still there"
+  # The header backup still holds the keys. Remove it only when it is THIS vault's.
+  if [ -n "$HEADER_BACKUP" ]; then
+    if [ "$($SUDO cryptsetup luksUUID "$HEADER_BACKUP" 2>/dev/null || true)" = "$uuid" ]; then
+      shred -u "$HEADER_BACKUP" && echo "vaultdir: header backup $HEADER_BACKUP removed" ||
+        echo "vaultdir: WARNING: could not remove the header backup $HEADER_BACKUP; delete it yourself" >&2
+    else echo "vaultdir: WARNING: $HEADER_BACKUP is missing or belongs to another vault; left alone. If its disk is not mounted now, delete that copy yourself" >&2; fi
+  fi
+  rm -f "$img" "$IMAGE"
+  $SUDO systemctl stop "$UNIT.timer" "$UNIT.service" >/dev/null 2>&1 || true
+  if [ -d "$MOUNT" ]; then rmdir "$MOUNT" 2>/dev/null || echo "vaultdir: $MOUNT is not empty; left alone" >&2; fi
+  echo "vaultdir: $name deleted"
+  [ ! -f "$conf" ] || echo "vaultdir: its settings are still in $conf, so init $name can create it again"
   ;;
 require)
   is_mounted && exit 0

@@ -6,7 +6,7 @@ V=$(cd "$(dirname "$0")/.." && pwd)/bin/vaultdir
 T=$(mktemp -d); pass=0 fail=0
 ok(){ echo "ok   $1"; pass=$((pass+1)); }; no(){ echo "FAIL $1"; fail=$((fail+1)); }
 check(){ if eval "$2"; then ok "$1"; else no "$1"; fi; }
-cleanup(){ for n in vt1 vt2 vhb vblank; do VAULTDIR_CONF=$T/$n.conf "$V" close $n >/dev/null 2>&1; done; rm -rf "$T"; }
+cleanup(){ for n in vt1 vt2 vhb vblank vsz vdel; do VAULTDIR_CONF=$T/$n.conf "$V" close $n >/dev/null 2>&1; done; rm -rf "$T"; }
 trap cleanup EXIT
 mk(){ mkdir -p "$T/$1/m"; printf 'IMAGE=%s/%s/img\nMOUNT=%s/%s/m\nTIMEOUT=%s\nSIZE=32M\nHEADER_BACKUP=%s/%s/hdr\n' "$T" "$1" "$T" "$1" "$2" "$T" "$1" > "$T/$1.conf"; }
 printf 'test-passphrase-123' > "$T/key"; chmod 600 "$T/key"
@@ -58,6 +58,44 @@ mk vblank 10min
 mk vhb 10min; sed -i "s#^HEADER_BACKUP=.*#HEADER_BACKUP=$T/no-such-dir/hdr#" "$T/vhb.conf"
 check "missing HEADER_BACKUP dir: refused, nothing created" '! VAULTDIR_CONF=$T/vhb.conf VAULTDIR_TEST_KEYFILE=$T/key "$V" init vhb >/dev/null 2>&1; [ ! -e $T/vhb/img ]'
 check "failed init leaves no image" '! VAULTDIR_CONF=$T/vblank.conf VAULTDIR_TEST_KEYFILE=$T/does-not-exist "$V" init vblank >/dev/null 2>&1; [ ! -e $T/vblank/img ]'
+
+# resize: contents survive, the filesystem follows at the next open, nothing shrinks
+export TK=$T/key; run(){ local n=$1; shift; VAULTDIR_CONF=$T/$n.conf VAULTDIR_TEST_KEYFILE=$TK "$V" "$1" "$n" "${@:2}"; }
+fsmb(){ echo $(( $(stat -f -c '%b*%S' "$1") / 1048576 )); }
+mk vsz 10min; echo keepme > "$T/vsz/m/k"
+check "init --size beats the config" 'run vsz init --adopt --size 40M >/dev/null && [ "$(stat -c %s $T/vsz/img)" = $((40*1048576)) ]'
+check "init --size refuses nonsense" '! run vblank init --size 5X >/dev/null 2>&1 && [ ! -e $T/vblank/img ]'
+check "init bigger than the disk: refused, no image left" '! run vblank init --size 900000T >/dev/null 2>&1 && [ ! -e $T/vblank/img ]'
+check "resize an OPEN vault" 'run vsz resize 300M >/dev/null && [ "$(stat -c %s $T/vsz/img)" = $((300*1048576)) ]'
+check "resize open: files still readable, old size" '[ "$(cat $T/vsz/m/k)" = keepme ] && [ $(fsmb $T/vsz/m) -lt 40 ]'
+run vsz close >/dev/null; run vsz open >/dev/null
+check "after reopening: new size, contents kept" '[ $(fsmb $T/vsz/m) -gt 220 ] && [ "$(cat $T/vsz/m/k)" = keepme ]'
+check "the new space is really writable" 'head -c 150M /dev/urandom > $T/vsz/m/big && a=$(sha256sum < $T/vsz/m/big) && run vsz close >/dev/null && run vsz open >/dev/null && [ "$(sha256sum < $T/vsz/m/big)" = "$a" ]'
+run vsz close >/dev/null
+check "resize a CLOSED vault" 'run vsz resize 400M >/dev/null && run vsz open >/dev/null && [ $(fsmb $T/vsz/m) -gt 320 ] && [ "$(cat $T/vsz/m/k)" = keepme ]'
+run vsz close >/dev/null
+check "resize never shrinks" '! run vsz resize 64M >/dev/null 2>&1 && [ "$(stat -c %s $T/vsz/img)" = $((400*1048576)) ]'
+check "resize beyond the disk: refused, size unchanged" '! run vsz resize 900000T >/dev/null 2>&1 && [ "$(stat -c %s $T/vsz/img)" = $((400*1048576)) ]'
+check "resize refuses nonsense" '! run vsz resize 5X >/dev/null 2>&1 && ! run vsz resize >/dev/null 2>&1'
+check "filesystem clean after growing" 'sudo cryptsetup open --key-file $TK $T/vsz/img vaultdir-vsz && sudo e2fsck -fn /dev/mapper/vaultdir-vsz >/dev/null 2>&1; r=$?; sudo cryptsetup close vaultdir-vsz; [ $r = 0 ]'
+
+# delete: refusals first, each must leave the image in place
+mk vdel 10min; run vdel init >/dev/null; cp "$T/vdel/hdr" "$T/hdr.copy"
+check "delete refuses an open vault" '! run vdel delete --confirm vdel >/dev/null 2>&1 && [ -e $T/vdel/img ] && run vdel status >/dev/null'
+run vdel close >/dev/null
+check "delete without a terminal needs --confirm" '! run vdel delete </dev/null >/dev/null 2>&1 && run vdel check >/dev/null'
+check "delete refuses the wrong name" '! run vdel delete --confirm vsz >/dev/null 2>&1 && run vdel check >/dev/null'
+# The name is typed after a pause: sudo's own pty swallows input that comes before the question.
+typed(){ (sleep 3; echo "$1"; sleep 3) | script -qec "VAULTDIR_CONF=$T/vdel.conf $V delete vdel" /dev/null > "$T/typed" 2>&1; }
+check "delete on a terminal: wrong name refused" 'typed nope; grep -q "does not match" $T/typed && run vdel check >/dev/null'
+echo precious > "$T/notavault"; sed "s#^IMAGE=.*#IMAGE=$T/notavault#" "$T/vdel.conf" > "$T/vwrong.conf"
+check "delete refuses a file that is no vault" '! run vwrong delete --confirm vwrong >/dev/null 2>&1 && [ "$(cat $T/notavault)" = precious ]'
+cp "$T/vsz/hdr" "$T/other.hdr"; ln "$T/vdel/img" "$T/img.kept"
+check "delete removes image, header backup and mount point" 'run vdel delete --confirm vdel >/dev/null && [ ! -e $T/vdel/img ] && [ ! -e $T/vdel/hdr ] && [ ! -e $T/vdel/m ]'
+check "the keys are gone from the data itself" '! sudo cryptsetup open --test-passphrase --key-file $TK $T/img.kept 2>/dev/null'
+check "delete stops the timer" '! systemctl is-active -q vaultdir-close-vdel.timer'
+sed -i "s#^HEADER_BACKUP=.*#HEADER_BACKUP=$T/other.hdr#" "$T/vdel.conf"
+check "delete on a terminal works; another vault's header backup is left alone" 'cp $T/other.hdr $T/o2 && rm $T/other.hdr && mkdir -p $T/vdel/m && run vdel init >/dev/null && run vdel close >/dev/null && cp $T/o2 $T/other.hdr && typed vdel; grep -q "belongs to another vault" $T/typed && [ ! -e $T/vdel/img ] && cmp -s $T/o2 $T/other.hdr'
 
 PY=${VAULTDIR_PY:-$HOME/.local/share/ownbox/tools/use-computer/.venv/bin/python}
 if "$PY" -c 'import use_computer.secretpage' 2>/dev/null; then
